@@ -44,7 +44,7 @@ enum {
   IDC_TREE = 100, IDC_NAME, IDC_PATH, IDC_COMMENT, IDC_JUMP, IDC_JUMPNEW, IDC_NEWWIN,
   IDM_NEWKEY = 200, IDM_NEWFOLDER, IDM_NEWSUBFOLDER, IDM_NEWROOTFOLDER, IDM_RENAME, IDM_DELETE, IDM_ADDREG, IDM_IMPORT, IDM_EXPORT, IDM_EXIT,
   IDM_OPT_NEWWIN = 210, IDM_OPT_ONTOP, IDM_OPT_SHELL, IDM_ABOUT = 220,
-  IDM_JUMP = 230, IDM_JUMPNEW, IDM_COPYPATH,
+  IDM_JUMP = 230, IDM_JUMPNEW, IDM_COPYPATH, IDM_EXPRESTORE,
   IDD_ALL = 300, IDD_NONE, IDD_TOP, IDD_SUB, IDD_COMBO, IDD_LIST
 };
 enum {
@@ -1579,6 +1579,38 @@ static wchar_t *BuildVbs(const wchar_t *keyPath, BOOL newWin)
   return b.p;
 }
 
+/* Скрипт восстановления: рядом с ним лежит одноимённый .reg,
+ * созданный через reg.exe export. Это сохраняет всю иерархию подразделов. */
+static wchar_t *BuildRestoreBat(const wchar_t *regName)
+{
+  WBuf b = { 0 };
+  wb_adds(&b, L"@echo off\r\nsetlocal\r\n");
+  wb_adds(&b, L"echo Restoring registry data from \"%~dp0");
+  wb_adds(&b, regName);
+  wb_adds(&b, L"\"...\r\n");
+  wb_adds(&b, L"reg import \"%~dp0");
+  wb_adds(&b, regName);
+  wb_adds(&b, L"\"\r\n");
+  wb_adds(&b, L"if errorlevel 1 (echo Registry import failed. & exit /b 1)\r\n");
+  wb_adds(&b, L"echo Registry import completed.\r\nendlocal\r\n");
+  return b.p;
+}
+
+static wchar_t *BuildRestoreVbs(const wchar_t *regName)
+{
+  WBuf b = { 0 };
+  wb_adds(&b, L"' Key Shelf Reg Jumper: restore an exported registry branch\r\n");
+  wb_adds(&b, L"Option Explicit\r\nDim sh, f, rc\r\n");
+  wb_adds(&b, L"Set sh = CreateObject(\"WScript.Shell\")\r\n");
+  wb_adds(&b, L"f = Replace(WScript.ScriptFullName, WScript.ScriptName, \"\") & \"");
+  wb_adds(&b, regName);
+  wb_adds(&b, L"\"\r\n");
+  wb_adds(&b, L"rc = sh.Run(\"reg.exe import \"\"\" & f & \"\"\"\", 1, True)\r\n");
+  wb_adds(&b, L"If rc <> 0 Then WScript.Echo \"Registry import failed: \" & rc : WScript.Quit rc\r\n");
+  wb_adds(&b, L"WScript.Echo \"Registry import completed.\"\r\n");
+  return b.p;
+}
+
 static BOOL WriteUtf8File(const wchar_t *file, const wchar_t *text)
 {
   int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
@@ -1932,6 +1964,7 @@ typedef struct {
   int batMode;               /* 0 NO, 1 NW, 2 оба */
   HWND cFBat, cFVbs;
   BOOL fBat, fVbs;
+  BOOL restore;
 } ExpDlg;
 
 static void AddDirsCombo(ExpDlg *d, const wchar_t *dir, int depth)
@@ -2749,6 +2782,47 @@ static void ActExpBat(void)
   if (MessageBoxW(g_hMain, msg, APP_NAME, MB_YESNO | MB_ICONINFORMATION) == IDYES)
     ShellExecuteW(g_hMain, L"open", g_batDir, NULL, NULL, SW_SHOWNORMAL);
   free(d);
+  free(tl.t);
+}
+
+/* Экспорт данных для переноса/восстановления. В отличие от старой команды
+ * «Экспорт в .bat», здесь создаётся настоящий .reg через reg export, а BAT и
+ * VBS являются только удобными запускалками этого файла. */
+static void ActExpRestore(void)
+{
+  TargetList tl;
+  int i, made = 0, failed = 0;
+  wchar_t msg[1200], ts[32], regFile[MAX_PATH + 16], batFile[MAX_PATH + 16], vbsFile[MAX_PATH + 16];
+  memset(&tl, 0, sizeof tl);
+  if (g_tab != 0 && !g_extraTarget[0]) { MessageBoxW(g_hMain, L"Откройте вкладку «Закладки» и выберите или отметьте ветки.", APP_NAME, MB_ICONINFORMATION); return; }
+  CollectTargets(&tl);
+  if (tl.n == 0) {
+    MessageBoxW(g_hMain, L"Нечего экспортировать: выберите ветку (или папку с ветками) либо отметьте ветки флажками.", APP_NAME, MB_ICONINFORMATION);
+    free(tl.t); return;
+  }
+  EnsureDir(g_savedDir);
+  MakeTimestamp(ts, 32);
+  for (i = 0; i < tl.n; i++) {
+    wchar_t tag[400], base[700], *text, em[500];
+    KeyTag(tl.t[i].path, tag, 400);
+    MakeRegName(base, 700, 180, ts, L"восстановление", tag);
+    _snwprintf(regFile, MAX_PATH + 15, L"%ls\\%ls.reg", g_savedDir, base);
+    UniquePath(regFile, MAX_PATH + 16);
+    if (RunRegExport(tl.t[i].path, regFile, em, 500) != 0) { failed++; Log(L"Экспорт восстановления: %ls: %ls", tl.t[i].path, em); continue; }
+    wcscpy(batFile, regFile); wcscpy(batFile + wcslen(batFile) - 4, L".bat");
+    wcscpy(vbsFile, regFile); wcscpy(vbsFile + wcslen(vbsFile) - 4, L".vbs");
+    text = BuildRestoreBat(PathFindFileNameW(regFile));
+    if (text && WriteUtf8File(batFile, text)) made++; else failed++;
+    free(text);
+    text = BuildRestoreVbs(PathFindFileNameW(regFile));
+    if (text && WriteUtf16File(vbsFile, text)) made++; else failed++;
+    free(text);
+  }
+  _snwprintf(msg, 1199, L"Создано файлов восстановления: %d%ls.\n\nПапка:\n%ls\n\nОткрыть её?", made, failed ? L" (ошибок: см. keyshelf.log)" : L"", g_savedDir);
+  msg[1199] = 0;
+  Log(L"Экспорт восстановления: создано %d, ошибок %d, папка %ls", made, failed, g_savedDir);
+  if (MessageBoxW(g_hMain, msg, APP_NAME, MB_YESNO | (failed ? MB_ICONWARNING : MB_ICONINFORMATION)) == IDYES)
+    ShellExecuteW(g_hMain, L"open", g_savedDir, NULL, NULL, SW_SHOWNORMAL);
   free(tl.t);
 }
 
@@ -4061,7 +4135,8 @@ static void LvCol(HWND lv, int i, const wchar_t *t, int w)
 /* ---- ключи командной строки ---- */
 typedef enum {
   C_NONE = 0, C_HELP, C_VERSION, C_JUMP, C_JUMPM, C_ADD, C_GOTO, C_LIST, C_EXPORT, C_SAVETO, C_BAT, C_VBS,
-  C_SNAP, C_CMP, C_SNAPS, C_WATCH, C_HOLD, C_OPEN, C_OPENWITH, C_OPENNP, C_IMPORT, C_CLEANTMP, C_LOG, C_ADDREG, C_PROBE
+  C_SNAP, C_CMP, C_SNAPS, C_WATCH, C_HOLD, C_OPEN, C_OPENWITH, C_OPENNP, C_IMPORT, C_CLEANTMP, C_LOG, C_ADDREG, C_PROBE,
+  C_INSTALL, C_UNINSTALL, C_CHECKOUT
 } CliCmd;
 
 typedef struct {
@@ -4070,10 +4145,15 @@ typedef struct {
   wchar_t badArg[200];
   wchar_t *pos[64];
   int npos;
-  BOOL noGui, yes, excl, norec, apply, newWin;
-  wchar_t out[MAX_PATH], cfg[MAX_PATH];
+  BOOL noGui, yes, excl, norec, apply, newWin, service;
+  wchar_t out[MAX_PATH], cfg[MAX_PATH], serviceKey[256], serviceName[256], serviceDesc[512];
 } Cli;
 static Cli g_cli;
+static SERVICE_STATUS g_serviceStatus;
+static SERVICE_STATUS_HANDLE g_serviceStatusHandle;
+static HANDLE g_serviceStopEvent;
+
+static int RunServiceMode(void);
 
 static void ParseCli(int argc, wchar_t **argv)
 {
@@ -4084,7 +4164,8 @@ static void ParseCli(int argc, wchar_t **argv)
     { L"bat", C_BAT }, { L"export-bat", C_BAT }, { L"vbs", C_VBS }, { L"export-vbs", C_VBS },
     { L"snap", C_SNAP }, { L"cmp", C_CMP }, { L"snaps", C_SNAPS }, { L"watch", C_WATCH }, { L"hold", C_HOLD },
     { L"open", C_OPEN }, { L"open-with", C_OPENWITH }, { L"open-notepad", C_OPENNP }, { L"import", C_IMPORT },
-    { L"clean-tmp", C_CLEANTMP }, { L"log", C_LOG }, { L"addreg", C_ADDREG }, { L"probe", C_PROBE }
+    { L"clean-tmp", C_CLEANTMP }, { L"log", C_LOG }, { L"addreg", C_ADDREG }, { L"probe", C_PROBE },
+    { L"install", C_INSTALL }, { L"uninstall", C_UNINSTALL }, { L"check-out", C_CHECKOUT }
   };
   int i;
   size_t k;
@@ -4101,8 +4182,12 @@ static void ParseCli(int argc, wchar_t **argv)
     if (!_wcsicmp(nm, L"norec")) { g_cli.norec = TRUE; continue; }
     if (!_wcsicmp(nm, L"apply")) { g_cli.apply = TRUE; continue; }
     if (!_wcsicmp(nm, L"new")) { g_cli.newWin = TRUE; continue; }
+    if (!_wcsicmp(nm, L"service")) { g_cli.service = TRUE; continue; }
     if (!_wcsicmp(nm, L"out") && i + 1 < argc) { wcsncpy(g_cli.out, argv[++i], MAX_PATH - 1); continue; }
     if (!_wcsicmp(nm, L"cfg") && i + 1 < argc) { wcsncpy(g_cli.cfg, argv[++i], MAX_PATH - 1); continue; }
+    if (!_wcsicmp(nm, L"key") && i + 1 < argc) { wcsncpy(g_cli.serviceKey, argv[++i], 255); continue; }
+    if (!_wcsicmp(nm, L"name") && i + 1 < argc) { wcsncpy(g_cli.serviceName, argv[++i], 255); continue; }
+    if (!_wcsicmp(nm, L"description") && i + 1 < argc) { wcsncpy(g_cli.serviceDesc, argv[++i], 511); continue; }
     for (k = 0; k < sizeof cmds / sizeof cmds[0]; k++) {
       if (!_wcsicmp(nm, cmds[k].name)) {
         found = TRUE;
@@ -4242,8 +4327,11 @@ static const wchar_t *HELP_TEXT =
   L"СОХРАНЕНИЕ И ЭКСПОРТ\n"
   L"  /export ветка... файл.reg            выгрузить ветки в один .reg-файл\n"
   L"  /saveto ветка... [\"заметка\"]         сохранить в архив Saved (дата, время и заметка в имени файла)\n"
-  L"  /bat | /export-bat ветка... [NO|NW|BOTH] [папка]   скрипт .bat, открывающий regedit на ветке\n"
+  L"  /bat | /export-bat ветка... [NO|NW|BOTH] [папка]   скрипт-переходник, открывающий regedit на ветке\n"
   L"  /vbs | /export-vbs ветка... [NO|NW|BOTH] [папка]   то же в виде .vbs (VBScript)\n"
+  L"  /install /key ключ [/name имя] [/description описание]   зарегистрировать фоновую службу\n"
+  L"  /uninstall /key ключ                 удалить зарегистрированную службу\n"
+  L"  /check-out                            одноразовая фоновая проверка сохранённых профилей\n"
   L"      NO   (Normal Open) - обычный способ: уже открытый regedit закрывается и запускается заново на ветке\n"
   L"      NW   (New Window)  - новое окно regedit /m: уже открытые окна не трогаются (по умолчанию)\n"
   L"      BOTH - создать оба варианта. Имена файлов: NO-HKLM_SOFTWARE_...bat и NW-HKLM_SOFTWARE_...bat\n\n"
@@ -4314,7 +4402,7 @@ static int GetRegeditKey(wchar_t *out)
 }
 
 /* ---- диалог «что сделать с веткой» ---- */
-enum { IDP_BOOK = 600, IDP_SAVE, IDP_SNAP, IDP_BAT, IDP_WATCH, IDP_HOLD, IDP_EDIT };
+enum { IDP_BOOK = 600, IDP_SAVE, IDP_SNAP, IDP_BAT, IDP_WATCH, IDP_HOLD, IDP_EDIT, IDP_RESTORE };
 
 typedef struct { HWND hwnd; wchar_t path[2048]; const wchar_t *src; BOOL done; int choice; } PickDlg;
 
@@ -4436,6 +4524,7 @@ static void ActTakeBranch(void)
     case IDP_SAVE: wcscpy(g_extraTarget, path); ActSave(); g_extraTarget[0] = 0; break;
     case IDP_SNAP: wcscpy(g_extraTarget, path); ActSnapNew(); g_extraTarget[0] = 0; SwitchTab(2); break;
     case IDP_BAT: wcscpy(g_extraTarget, path); ActExpBat(); g_extraTarget[0] = 0; break;
+    case IDP_RESTORE: wcscpy(g_extraTarget, path); ActExpRestore(); g_extraTarget[0] = 0; break;
     case IDP_WATCH: wcscpy(g_extraTarget, path); ActWatchStart(); g_extraTarget[0] = 0; SwitchTab(3); break;
     case IDP_HOLD: ProtAddPath(path, TRUE); SwitchTab(4); break;
     case IDP_EDIT: wcscpy(g_extraTarget, path); ActEditInEditor(0); g_extraTarget[0] = 0; break;
@@ -6041,6 +6130,105 @@ static int CliProbeCmd(void)
   return r;
 }
 
+static BOOL ValidServicePart(const wchar_t *s)
+{
+  const wchar_t *p;
+  if (!s || !s[0] || wcslen(s) >= 240) return FALSE;
+  for (p = s; *p; p++) if (*p == L'"' || *p == L'\\' || *p < 32) return FALSE;
+  return TRUE;
+}
+
+static int CliInstallService(void)
+{
+  SC_HANDLE scm, svc;
+  SERVICE_DESCRIPTIONW sd;
+  wchar_t bin[MAX_PATH + 600], msg[500];
+  if (!ValidServicePart(g_cli.serviceKey)) return UsageErr(L"/install: укажите корректное имя ключа через /key.");
+  if (!g_cli.serviceName[0]) wcscpy(g_cli.serviceName, g_cli.serviceKey);
+  if (!g_cli.serviceDesc[0]) wcscpy(g_cli.serviceDesc, L"Key Shelf Reg Jumper background registry monitor");
+  GetModuleFileNameW(NULL, g_exe, MAX_PATH);
+  _snwprintf(bin, MAX_PATH + 599, L"\"%ls\" /service /key \"%ls\"", g_exe, g_cli.serviceKey);
+  scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+  if (!scm) { ConPrint(L"Не удалось открыть SCM (ошибка %lu). Нужны права администратора.\n", GetLastError()); return 1; }
+  svc = CreateServiceW(scm, g_cli.serviceKey, g_cli.serviceName, SERVICE_ALL_ACCESS,
+                       SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                       bin, NULL, NULL, NULL, NULL, NULL);
+  if (!svc) {
+    DWORD e = GetLastError();
+    CloseServiceHandle(scm);
+    if (e == ERROR_SERVICE_EXISTS) ConPrint(L"Служба уже существует: %ls\n", g_cli.serviceKey);
+    else ConPrint(L"Не удалось создать службу (ошибка %lu). Нужны права администратора.\n", e);
+    return 1;
+  }
+  sd.lpDescription = g_cli.serviceDesc;
+  ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &sd);
+  CloseServiceHandle(svc); CloseServiceHandle(scm);
+  _snwprintf(msg, 499, L"Служба установлена: %ls\nИмя: %ls\nОписание: %ls", g_cli.serviceKey, g_cli.serviceName, g_cli.serviceDesc);
+  ConPrint(L"%ls\n", msg);
+  return 0;
+}
+
+static int CliUninstallService(void)
+{
+  SC_HANDLE scm, svc;
+  if (!ValidServicePart(g_cli.serviceKey)) return UsageErr(L"/uninstall: укажите имя службы через /key.");
+  scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+  if (!scm) { ConPrint(L"Не удалось открыть SCM (ошибка %lu).\n", GetLastError()); return 1; }
+  svc = OpenServiceW(scm, g_cli.serviceKey, DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);
+  if (!svc) { DWORD e = GetLastError(); CloseServiceHandle(scm); ConPrint(L"Служба не найдена (ошибка %lu).\n", e); return 3; }
+  DeleteService(svc);
+  CloseServiceHandle(svc); CloseServiceHandle(scm);
+  ConPrint(L"Запрос на удаление службы отправлен: %ls\n", g_cli.serviceKey);
+  return 0;
+}
+
+static void WINAPI KsServiceHandler(DWORD control)
+{
+  if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
+    g_serviceStatus.dwCurrentState = SERVICE_STOP_PENDING;
+    SetServiceStatus(g_serviceStatusHandle, &g_serviceStatus);
+    if (g_serviceStopEvent) SetEvent(g_serviceStopEvent);
+  }
+}
+
+static void WINAPI KsServiceMain(DWORD argc, LPWSTR *argv)
+{
+  (void)argc; (void)argv;
+  g_serviceStatusHandle = RegisterServiceCtrlHandlerW(g_cli.serviceKey[0] ? g_cli.serviceKey : L"", KsServiceHandler);
+  if (!g_serviceStatusHandle) return;
+  memset(&g_serviceStatus, 0, sizeof g_serviceStatus);
+  g_serviceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+  g_serviceStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+  g_serviceStatus.dwCurrentState = SERVICE_START_PENDING;
+  SetServiceStatus(g_serviceStatusHandle, &g_serviceStatus);
+  g_serviceStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!g_serviceStopEvent || g_npitems == 0 || !ProtBegin(g_pitems, g_npitems, FALSE, FALSE)) {
+    g_serviceStatus.dwCurrentState = SERVICE_STOPPED;
+    g_serviceStatus.dwWin32ExitCode = ERROR_SERVICE_NOT_FOUND;
+    SetServiceStatus(g_serviceStatusHandle, &g_serviceStatus);
+    return;
+  }
+  g_serviceStatus.dwCurrentState = SERVICE_RUNNING;
+  SetServiceStatus(g_serviceStatusHandle, &g_serviceStatus);
+  WaitForSingleObject(g_serviceStopEvent, INFINITE);
+  WatchStopSet(&g_prot);
+  g_serviceStatus.dwCurrentState = SERVICE_STOPPED;
+  SetServiceStatus(g_serviceStatusHandle, &g_serviceStatus);
+}
+
+static int RunServiceMode(void)
+{
+  SERVICE_TABLE_ENTRYW table[2];
+  memset(table, 0, sizeof table);
+  table[0].lpServiceName = g_cli.serviceKey[0] ? g_cli.serviceKey : L"KeyShelfRegJumper";
+  table[0].lpServiceProc = KsServiceMain;
+  if (!StartServiceCtrlDispatcherW(table)) {
+    ConPrint(L"Не удалось запустить службу (ошибка %lu). Запускайте программу через SCM.\n", GetLastError());
+    return 1;
+  }
+  return 0;
+}
+
 /* главный диспетчер консольных команд */
 static int RunCli(void)
 {
@@ -6072,6 +6260,9 @@ static int RunCli(void)
     case C_LOG: return CliLogCmd();
     case C_ADDREG: return CliAddRegCmd();
     case C_PROBE: return CliProbeCmd();
+    case C_INSTALL: return CliInstallService();
+    case C_UNINSTALL: return CliUninstallService();
+    case C_CHECKOUT: return UsageErr(L"/check-out пока требует сохранённых областей наблюдения; режим будет подключён вместе с профилями наблюдения.");
     default: break;
   }
   return 2;
@@ -6166,6 +6357,7 @@ static void ShowTreeMenu(void)
   if (nd) {
     AppendMenuW(pm, MF_STRING, IDM_SAVE, L"Сохранить ветку(и) в .reg...\tCtrl+S");
     AppendMenuW(pm, MF_STRING, IDM_EXPBAT, L"Экспорт в .bat...");
+    AppendMenuW(pm, MF_STRING, IDM_EXPRESTORE, L"Экспорт восстановления (.reg + .bat + .vbs)...");
     AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
   }
   AppendMenuW(pm, MF_STRING, IDM_TAKE, L"Взять ветку из открытого regedit...\tCtrl+G");
@@ -6406,6 +6598,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         case IDM_ADDREG: ActAddReg(); break;
         case IDM_SAVE: ActSave(); break;
         case IDM_EXPBAT: ActExpBat(); break;
+        case IDM_EXPRESTORE: ActExpRestore(); break;
         case IDM_OPENREG_N: OpenRegedit(FALSE); break;
         case IDM_OPENREG_W: OpenRegedit(TRUE); break;
         case IDM_CHECKALL: if (g_tab == 0) { SetCheckAll(TRUE); UpdateCount(); } break;
@@ -6773,6 +6966,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
   g_logOn = GetPrivateProfileIntW(L"Options", L"LogEnabled", 1, g_iniFile) != 0;
   g_clearTmp = GetPrivateProfileIntW(L"Options", L"ClearTmp", 1, g_iniFile) != 0;
   ProtLoad();
+  if (g_cli.service) {
+    ConInit();
+    return RunServiceMode();
+  }
   if (argc > 1) ConInit();
   if (g_cli.bad || (g_cli.cmd != C_NONE && !(g_cli.cmd == C_ADDREG && !g_cli.noGui)) || (g_cli.noGui && g_cli.cmd == C_NONE)) return RunCli();
 #ifdef KS_CONSOLE
@@ -6875,7 +7072,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     AppendMenuW(mv, MF_STRING, IDM_OPENREG_W, L"Открыть regedit в новом окне (/m)");
     AppendMenuW(mv, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mv, MF_STRING, IDM_SAVE, L"Сохранить ветку(и) в .reg...\tCtrl+S");
-    AppendMenuW(mv, MF_STRING, IDM_EXPBAT, L"Экспорт ветки(ей) в .bat / .vbs...");
+    AppendMenuW(mv, MF_STRING, IDM_EXPBAT, L"Экспорт запускалки в .bat / .vbs...");
+    AppendMenuW(mv, MF_STRING, IDM_EXPRESTORE, L"Экспорт восстановления (.reg + .bat + .vbs)...");
     AppendMenuW(mv, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mv, MF_STRING, IDM_EDIT_DEF, L"Править в текстовом редакторе по умолчанию...");
     AppendMenuW(mv, MF_STRING, IDM_EDIT_NP, L"Править в Блокноте (notepad.exe)...");
