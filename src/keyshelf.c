@@ -32,7 +32,7 @@ static BOOL CfgSet(const wchar_t *sec, const wchar_t *key, const wchar_t *val);
 #define WritePrivateProfileStringW(s, k, v, f) CfgSet((s), (k), (v))
 
 #define APP_NAME   L"Key Shelf Reg Jumper"
-#define APP_VER_STR L"0.5"
+#define APP_VER_STR L"0.6"
 #define APP_VER    APP_VER_STR
 #define CLS_MAIN   L"KeyShelfMainWnd"
 #define CLS_DLG    L"KeyShelfRegDlg"
